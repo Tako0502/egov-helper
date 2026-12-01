@@ -4,9 +4,11 @@ name: Deploy signer
 #   - Every push to main runs this workflow.
 #   - It reads the VERSION file at the repo root.
 #   - If tag "signer-vX.Y.Z" already exists, the workflow exits with no deploy.
-#   - If the tag is new, it SSHes to atasuai-co-1, runs git pull + docker
-#     compose build + up, health-checks via the public Cloudflare URL, and
-#     finally creates the tag on the deployed commit.
+#   - If the tag is new, it SSHes to atasuai-co-1 and then atasuai-co-2, runs
+#     git pull + docker compose build + up on each, health-checks both through
+#     their Cloudflare tunnel names, and finally creates the tag on the deployed
+#     commit. Both boxes serve api-sign.atasuai.com (LB pool co1 + co2 since
+#     2026-12-01); the signer is stateless (sign / info / cms inspect+verify).
 #
 # Rollback: see deploy/co1/rollback.sh on the server.
 
@@ -86,15 +88,26 @@ jobs:
               ProxyCommand ssh -W %h:%p atasuai-jump
               StrictHostKeyChecking accept-new
               UserKnownHostsFile ~/.ssh/known_hosts
+
+          Host atasuai-co-2
+              HostName 10.128.0.8
+              User atasuai-co-2
+              IdentityFile ~/.ssh/deploy_key
+              IdentitiesOnly yes
+              ProxyCommand ssh -W %h:%p atasuai-jump
+              StrictHostKeyChecking accept-new
+              UserKnownHostsFile ~/.ssh/known_hosts
           EOF
           chmod 600 ~/.ssh/config
 
-      - name: Deploy on atasuai-co-1
+      - name: Deploy on atasuai-co-1, then atasuai-co-2
         if: steps.tag.outputs.deploy == 'true'
         env:
           DEPLOY_REF: ${{ github.sha }}
         run: |
-          ssh atasuai-co-1 bash -s <<EOF
+          for HOST in atasuai-co-1 atasuai-co-2; do
+          echo "── deploying on $HOST ──"
+          ssh $HOST bash -s <<EOF
           set -euo pipefail
           cd ~/sign.atasuai.com/egov-helper
           git fetch --all --tags --prune
@@ -116,20 +129,24 @@ jobs:
           docker logs --tail 80 egov-signer
           exit 1
           EOF
+          done
 
       - name: External health check (via Cloudflare)
         if: steps.tag.outputs.deploy == 'true'
         run: |
-          for i in $(seq 1 15); do
-            RESP=$(curl -fsSL -m 10 https://co1-api-sign.atasuai.com/health-check || true)
-            if echo "$RESP" | grep -q '"ok":true'; then
-              echo "✓ live: $RESP"
-              exit 0
-            fi
-            sleep 3
+          for NODE in co1 co2; do
+            OK=0
+            for i in $(seq 1 15); do
+              RESP=$(curl -fsSL -m 10 https://$NODE-api-sign.atasuai.com/health-check || true)
+              if echo "$RESP" | grep -q '"ok":true'; then
+                echo "✓ $NODE live: $RESP"
+                OK=1
+                break
+              fi
+              sleep 3
+            done
+            [ "$OK" = 1 ] || { echo "✗ $NODE external health check failed"; exit 1; }
           done
-          echo "✗ external health check failed"
-          exit 1
 
       - name: Create + push tag
         if: steps.tag.outputs.deploy == 'true'
